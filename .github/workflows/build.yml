@@ -1,0 +1,174 @@
+name: Build & Release
+
+on:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Unit Tests & eBPF Generate
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install clang for eBPF
+        run: sudo apt-get update && sudo apt-get install -y clang linux-libc-dev
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Generate eBPF bindings
+        run: go generate ./internal/bpfprog/...
+
+      - name: Run unit tests
+        run: go test -v -race ./...
+
+  build-server:
+    name: Build gwknopd (linux/${{ matrix.goarch }})
+    needs: test
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - goarch: "386"
+            arch_name: "x86"
+          - goarch: "amd64"
+            arch_name: "amd64"
+          - goarch: "arm64"
+            arch_name: "aarch64"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install clang for eBPF
+        run: sudo apt-get update && sudo apt-get install -y clang linux-libc-dev
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Generate eBPF bindings
+        run: go generate ./internal/bpfprog/...
+
+      - name: Build gwknopd
+        env:
+          CGO_ENABLED: "0"
+          GOOS: linux
+          GOARCH: ${{ matrix.goarch }}
+        run: |
+          mkdir -p dist
+          OUT="dist/gwknopd-linux-${{ matrix.arch_name }}"
+          go build -trimpath -ldflags="-s -w" -o "${OUT}" ./cmd/gwknopd
+          sha256sum "${OUT}" > "${OUT}.sha256"
+
+      - name: Upload server binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: gwknopd-linux-${{ matrix.arch_name }}
+          path: dist/*
+
+  build-client:
+    name: Build gwknop (${{ matrix.goos }}/${{ matrix.arch_name }})
+    needs: test
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Linux (x86, amd64, aarch64)
+          - goos: linux
+            goarch: "386"
+            arch_name: "x86"
+            ext: ""
+          - goos: linux
+            goarch: "amd64"
+            arch_name: "amd64"
+            ext: ""
+          - goos: linux
+            goarch: "arm64"
+            arch_name: "aarch64"
+            ext: ""
+          # macOS (amd64, aarch64; Go does not support 32-bit darwin/386)
+          - goos: darwin
+            goarch: "amd64"
+            arch_name: "amd64"
+            ext: ""
+          - goos: darwin
+            goarch: "arm64"
+            arch_name: "aarch64"
+            ext: ""
+          # Windows (x86, amd64, aarch64)
+          - goos: windows
+            goarch: "386"
+            arch_name: "x86"
+            ext: ".exe"
+          - goos: windows
+            goarch: "amd64"
+            arch_name: "amd64"
+            ext: ".exe"
+          - goos: windows
+            goarch: "arm64"
+            arch_name: "aarch64"
+            ext: ".exe"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Build gwknop
+        env:
+          CGO_ENABLED: "0"
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+        run: |
+          mkdir -p dist
+          OUT="dist/gwknop-${{ matrix.goos }}-${{ matrix.arch_name }}${{ matrix.ext }}"
+          go build -trimpath -ldflags="-s -w" -o "${OUT}" ./cmd/gwknop
+          sha256sum "${OUT}" > "${OUT}.sha256"
+
+      - name: Upload client binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: gwknop-${{ matrix.goos }}-${{ matrix.arch_name }}
+          path: dist/*
+
+  release:
+    name: Publish GitHub Release
+    needs: [build-server, build-client]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-files
+          merge-multiple: true
+
+      - name: Generate combined checksums
+        run: |
+          cd release-files
+          rm -f *.sha256
+          sha256sum * > checksums.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: release-files/*
