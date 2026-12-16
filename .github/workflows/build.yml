@@ -18,8 +18,8 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install clang for eBPF
-        run: sudo apt-get update && sudo apt-get install -y clang linux-libc-dev
+      - name: Install clang and llvm for eBPF
+        run: sudo apt-get update && sudo apt-get install -y clang llvm linux-libc-dev
 
       - name: Setup Go
         uses: actions/setup-go@v5
@@ -50,8 +50,8 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install clang for eBPF
-        run: sudo apt-get update && sudo apt-get install -y clang linux-libc-dev
+      - name: Install clang and llvm for eBPF
+        run: sudo apt-get update && sudo apt-get install -y clang llvm linux-libc-dev
 
       - name: Setup Go
         uses: actions/setup-go@v5

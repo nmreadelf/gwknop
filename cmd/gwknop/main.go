@@ -12,10 +12,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
-
-	"golang.org/x/sys/unix"
 
 	"github.com/kongsys/gwknop/internal/config"
 	"github.com/kongsys/gwknop/internal/spa"
@@ -175,20 +172,4 @@ func parseCLITTL(raw string) (uint32, error) {
 		return 0, fmt.Errorf("TTL exceeds uint32 seconds")
 	}
 	return uint32(sec), nil
-}
-
-func setDontFragment(network, _ string, c syscall.RawConn) error {
-	var sockErr error
-	err := c.Control(func(fd uintptr) {
-		switch network {
-		case "udp4":
-			sockErr = unix.SetsockoptInt(int(fd), unix.IPPROTO_IP, unix.IP_MTU_DISCOVER, unix.IP_PMTUDISC_DO)
-		case "udp6":
-			sockErr = unix.SetsockoptInt(int(fd), unix.IPPROTO_IPV6, unix.IPV6_MTU_DISCOVER, unix.IPV6_PMTUDISC_DO)
-		}
-	})
-	if err != nil {
-		return err
-	}
-	return sockErr
 }
