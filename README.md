@@ -15,14 +15,16 @@
 - **零防火墙侵入**：不修改任何 `nftables` 链或 `iptables` 规则，与 UFW / Firewalld / Docker / Kubernetes 无缝共存；不调用外部命令，纯 Go Netlink 操作。
 - **eBPF 内核预过滤与隐身**：
   - 支持 `tcx`（Linux >= 6.6）与 `clsact`（Linux 5.8~6.5，绝不删除共用 `clsact`）；
-  - 双入口自动适配以太网/环回（含单/双层 VLAN）与纯三层接口（`wg0`、`tun0`、`tailscale0`、`ppp0`）；
+  - 支持多网卡同时挂载（如 `interfaces: [eth0, lo]`），双入口自动适配以太网/环回（含单/双层 VLAN）与纯三层接口（`wg0`、`tun0`、`tailscale0`、`ppp0`）；
   - 单源 IP + 全局双层令牌桶限速防洪泛，敲门包一律 `TC_ACT_SHOT` 静默丢弃（不回 `ICMP Port Unreachable`）。
 - **现代二进制 AEAD 协议**：
   - 基于 **XChaCha20-Poly1305**，提供两种定长报文格式：格式 1（58B，报文观察源地址）与格式 2（75B，密文认证指定客户端 IP，防中间人改写外层源地址）；
   - 持久化 WAL 防重放（44B 定长 + `CRC32`、`fsync` 落盘、满容与完整记录损坏 fail-closed）。
 - **双后端 & 双栈**：原生支持 **`nftables` Set** 与 **`iptables` + `ipset`**，均完整支持 IPv4 / IPv6 双栈与原子 TTL 刷新。
-- **便捷客户端**：
+- **便捷客户端与 HTTP 触发器**：
   - 支持 Linux / macOS / Windows（x86 / amd64 / aarch64）单二进制运行；
+  - 支持类似 `~/.ssh/config` 的本地快速配置（`~/.config/gwknop/client.yaml`），`gwknop knock <别名>` 一键触发 UDP 或 HTTP（含预定义 Header）敲门；
+  - 支持 **`gwknop serve` HTTP 守护进程模式**（监听 `unix:/path,0666` 或本地 TCP），可挂在 Nginx / Caddy / Traefik 后通过 HTTP 请求触发敲门；
   - 内置 **RFC 5389 STUN** 公网 IP 自动发现（`-stun`），NAT 环境下也可直接使用更安全的格式 2；
   - 配置与 `-ttl` 均支持扩展时长写法（如 `30s`、`1h30m`、`7d`、`1w`）。
 
@@ -76,7 +78,11 @@ make build
 ### 4. 客户端敲门
 
 ```bash
-# 推荐：通过 STUN 自动发现公网 IP 并发送格式 2（75B，AEAD 认证指定 IP）
+# 方式 A：使用本地预定义快速配置（~/.config/gwknop/client.yaml，支持 UDP 与 HTTP + 预定义 Header）
+gwknop knock prod-ssh
+gwknop knock corp-ssh -ttl 1h
+
+# 方式 B：通过 STUN 自动发现公网 IP 并发送格式 2（75B，AEAD 认证指定 IP）
 gwknop knock \
   -server 203.0.113.1:62201 \
   -profile 1 \
@@ -85,12 +91,24 @@ gwknop knock \
   -stun-server "stun.miwifi.com:3478,stun.chat.bilibili.com:3478,stun.cloudflare.com:3478" \
   -ttl 30s
 
-# 手动指定客户端 IP（格式 2）
+# 方式 C：手动指定客户端 IP（格式 2）或使用报文源地址（格式 1，58B）
 gwknop knock -server 203.0.113.1:62201 -profile 1 -key "<base64-key>" -allow-ip 198.51.100.25 -ttl 1h
-
-# 兜底：使用报文观察到的源地址（格式 1，58B）
 gwknop knock -server 203.0.113.1:62201 -profile 1 -key "<base64-key>"
 ```
+
+### 5. HTTP Trigger 模式（`gwknop serve` + 前端反向代理）
+
+如需通过浏览器书签、SSO 门户或 `curl` 经 Nginx / Caddy 触发敲门，可将客户端以 HTTP 守护进程运行（支持 `unix:/run/gwknop/clientd.sock,0666` 或本地 TCP，认证与限流由前端代理负责）：
+
+```bash
+gwknop serve -config /etc/gwknop/clientd.yaml
+
+# 经前端反代触发（自动提取 X-Forwarded-For 客户端 IP，默认 TTL 300s）
+curl -X POST "https://knock.example.com/knock?target=prod-ssh"
+curl -X POST "https://knock.example.com/knock?targetAddr=ssh.example.com:62201&ttl=1h"
+```
+
+完整的客户端快速配置、`gwknop serve` 配置、Nginx 转发与 `systemd` 模板见：[使用与部署指南](docs/usage.md) 与 [客户端 HTTP 守护进程设计文档](docs/design/client-daemon.md)。
 
 ---
 

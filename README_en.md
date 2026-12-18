@@ -15,14 +15,16 @@ Unlike traditional SPA implementations that rely on `libpcap` and shell out to m
 - **Zero Firewall Intrusion**: Never touches firewall chains or rules—coexists cleanly with UFW, Firewalld, Docker, and Kubernetes. Pure Go Netlink with zero external CLI dependencies.
 - **eBPF Pre-Filtering & Stealth**:
   - Supports `tcx` (Linux >= 6.6) with automatic fallback to `clsact` (Linux 5.8–6.5, never deleting shared `clsact` qdiscs);
-  - Dual TC entry points auto-selected by interface link layer: Ethernet/loopback (including single/double 802.1Q VLAN) and L3-only interfaces (`wg0`, `tun0`, `tailscale0`, `ppp0`);
+  - Multi-interface attachment (e.g., `interfaces: [eth0, lo]`) with dual TC entry points auto-selected by interface link layer: Ethernet/loopback (including single/double 802.1Q VLAN) and L3-only interfaces (`wg0`, `tun0`, `tailscale0`, `ppp0`);
   - Per-source-IP + global dual-layer token bucket rate limiting; knock packets are always silently dropped (`TC_ACT_SHOT`, no `ICMP Port Unreachable`).
 - **Modern Binary AEAD Protocol**:
   - Built on **XChaCha20-Poly1305** with two fixed-size formats: Format 1 (58B, observed source IP) and Format 2 (75B, AEAD-authenticated explicit client IP to prevent MITM source IP spoofing);
   - Persistent WAL replay store (44B fixed records + `CRC32`, `fsync` per entry, fail-closed on capacity exhaustion or complete-record corruption).
 - **Dual Backends & Dual-Stack**: Native **`nftables` Set** and **`iptables` + `ipset`** backends, both supporting IPv4/IPv6 dual-stack and atomic TTL refresh.
-- **Cross-Platform Client**:
+- **Cross-Platform Client & HTTP Trigger**:
   - Single-binary client for Linux, macOS, and Windows (`x86`, `amd64`, `aarch64`);
+  - Local SSH-config-like presets (`~/.config/gwknop/client.yaml`) for one-command `gwknop knock <alias>` over UDP or HTTP (with predefined HTTP headers);
+  - Built-in **`gwknop serve` HTTP trigger daemon** (listens on `unix:/path,0666` or loopback TCP) designed to run behind Nginx / Caddy / Traefik for SSO-gated web knocks;
   - Built-in **RFC 5389 STUN** public IP discovery (`-stun`) so clients behind NAT can still use the more secure Format 2;
   - Extended duration syntax (`30s`, `1h30m`, `7d`, `1w`) supported in both YAML config and CLI `-ttl`.
 
@@ -76,7 +78,11 @@ For full dual-stack `nftables` / `iptables + ipset` examples, `gwknopd.yaml`, an
 ### 4. Send a Knock Packet
 
 ```bash
-# Recommended: auto-discover public IP via STUN and send Format 2 (75B, authenticated IP)
+# Option A: Use local predefined presets (~/.config/gwknop/client.yaml, supports UDP & HTTP + headers)
+gwknop knock prod-ssh
+gwknop knock corp-ssh -ttl 1h
+
+# Option B: Auto-discover public IP via STUN and send Format 2 (75B, authenticated IP)
 gwknop knock \
   -server 203.0.113.1:62201 \
   -profile 1 \
@@ -85,12 +91,24 @@ gwknop knock \
   -stun-server "stun.cloudflare.com:3478,stun.l.google.com:19302" \
   -ttl 30s
 
-# Explicit client IP (Format 2)
+# Option C: Explicit client IP (Format 2) or observed packet source IP (Format 1, 58B)
 gwknop knock -server 203.0.113.1:62201 -profile 1 -key "<base64-key>" -allow-ip 198.51.100.25 -ttl 1h
-
-# Fallback: use observed packet source IP (Format 1, 58B)
 gwknop knock -server 203.0.113.1:62201 -profile 1 -key "<base64-key>"
 ```
+
+### 5. HTTP Trigger Mode (`gwknop serve` behind Reverse Proxy)
+
+To trigger knocks via browser, SSO portal, or `curl` behind Nginx / Caddy / Traefik (which handle auth & rate limiting), run the client as a local HTTP daemon (`unix:/run/gwknop/clientd.sock,0666` or loopback TCP):
+
+```bash
+gwknop serve -config /etc/gwknop/clientd.yaml
+
+# Trigger through your frontend proxy (extracts X-Forwarded-For, defaults to 300s TTL)
+curl -X POST "https://knock.example.com/knock?target=prod-ssh"
+curl -X POST "https://knock.example.com/knock?targetAddr=ssh.example.com:62201&ttl=1h"
+```
+
+See [Usage & Deployment Guide](docs/usage.md) and [Client HTTP Daemon Design](docs/design/client-daemon.md) for full `client.yaml`, `clientd.yaml`, Nginx, and `systemd` templates.
 
 ---
 
