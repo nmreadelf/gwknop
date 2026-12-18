@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"strings"
 	"syscall"
 
 	"github.com/cilium/ebpf"
@@ -26,7 +27,8 @@ const (
 
 // AttachOptions configures eBPF program loading and TC attachment.
 type AttachOptions struct {
-	Interface          string
+	Interface          string   // Single interface (backwards-compatible)
+	Interfaces         []string // Multiple interfaces, e.g. []string{"eth0", "lo"}
 	KnockPort          uint16
 	SrcRateLimitPPS    uint32
 	GlobalRateLimitPPS uint32
@@ -49,21 +51,30 @@ type Stats struct {
 	DropRingbufFull    uint64
 }
 
-// Program owns the loaded eBPF objects, TC attachment, and ring buffer reader.
-type Program struct {
-	objs        gwknopObjects
-	tcxLink     link.Link
-	clsactIface int
+type ifaceAttachment struct {
+	ifaceName    string
+	entryName    string
+	attachMode   string
+	tcxLink      link.Link
 	clsactFilter *netlink.BpfFilter
-	reader      *ringbuf.Reader
-	attachMode  string
-	entryName   string
 }
 
-// Attach loads the eBPF program, configures maps, and attaches to the target interface's TC ingress.
+// Program owns the loaded eBPF objects, TC attachments across one or more interfaces,
+// and the shared ring buffer reader.
+type Program struct {
+	objs        gwknopObjects
+	attachments []ifaceAttachment
+	reader      *ringbuf.Reader
+}
+
+// Attach loads the eBPF program, configures maps, and attaches to all target interfaces' TC ingress.
 func Attach(opts AttachOptions) (*Program, error) {
-	if opts.Interface == "" {
-		return nil, errors.New("bpfprog: interface is required")
+	ifaces := opts.Interfaces
+	if len(ifaces) == 0 && opts.Interface != "" {
+		ifaces = []string{opts.Interface}
+	}
+	if len(ifaces) == 0 {
+		return nil, errors.New("bpfprog: at least one interface is required")
 	}
 	if opts.KnockPort == 0 {
 		return nil, errors.New("bpfprog: knock_port must be > 0")
@@ -72,14 +83,23 @@ func Attach(opts AttachOptions) (*Program, error) {
 	// Best-effort memlock rlimit removal for kernels < 5.11.
 	_ = rlimit.RemoveMemlock()
 
-	nlLink, err := netlink.LinkByName(opts.Interface)
-	if err != nil {
-		return nil, fmt.Errorf("bpfprog: lookup interface %q: %w", opts.Interface, err)
+	// Validate all target interfaces and their link-layer types upfront before loading BPF.
+	type resolvedIface struct {
+		name   string
+		nlLink netlink.Link
+		useL3  bool
 	}
-
-	useL3, err := selectLinkLayerMode(nlLink.Attrs().EncapType)
-	if err != nil {
-		return nil, fmt.Errorf("bpfprog: interface %q: %w", opts.Interface, err)
+	resolved := make([]resolvedIface, 0, len(ifaces))
+	for _, name := range ifaces {
+		nlLink, err := netlink.LinkByName(name)
+		if err != nil {
+			return nil, fmt.Errorf("bpfprog: lookup interface %q: %w", name, err)
+		}
+		useL3, err := selectLinkLayerMode(nlLink.Attrs().EncapType)
+		if err != nil {
+			return nil, fmt.Errorf("bpfprog: interface %q: %w", name, err)
+		}
+		resolved = append(resolved, resolvedIface{name: name, nlLink: nlLink, useL3: useL3})
 	}
 
 	p := &Program{}
@@ -103,37 +123,47 @@ func Attach(opts AttachOptions) (*Program, error) {
 		return nil, fmt.Errorf("bpfprog: update config_map: %w", err)
 	}
 
-	prog := p.objs.GwknopTcEth
-	p.entryName = "gwknop_tc_eth"
-	if useL3 {
-		prog = p.objs.GwknopTcL3
-		p.entryName = "gwknop_tc_l3"
-	}
+	for _, ri := range resolved {
+		prog := p.objs.GwknopTcEth
+		entryName := "gwknop_tc_eth"
+		if ri.useL3 {
+			prog = p.objs.GwknopTcL3
+			entryName = "gwknop_tc_l3"
+		}
 
-	ifIndex := nlLink.Attrs().Index
-	if !opts.ForceClsact {
-		l, err := link.AttachTCX(link.TCXOptions{
-			Interface: ifIndex,
-			Program:   prog,
-			Attach:    ebpf.AttachTCXIngress,
-		})
-		if err == nil {
-			p.tcxLink = l
-			p.attachMode = "tcx"
-		} else {
-			// Fallback to clsact netlink filter on kernels without tcx support.
-			if err2 := p.attachClsact(nlLink, prog); err2 != nil {
-				_ = p.objs.Close()
-				return nil, fmt.Errorf("bpfprog: attach tcx (%v) and clsact fallback (%w) both failed", err, err2)
+		att := ifaceAttachment{
+			ifaceName: ri.name,
+			entryName: entryName,
+		}
+		ifIndex := ri.nlLink.Attrs().Index
+		if !opts.ForceClsact {
+			l, err := link.AttachTCX(link.TCXOptions{
+				Interface: ifIndex,
+				Program:   prog,
+				Attach:    ebpf.AttachTCXIngress,
+			})
+			if err == nil {
+				att.tcxLink = l
+				att.attachMode = "tcx"
+			} else {
+				f, err2 := attachClsactFilter(ri.nlLink, prog)
+				if err2 != nil {
+					_ = p.Close()
+					return nil, fmt.Errorf("bpfprog: interface %q attach tcx (%v) and clsact fallback (%w) both failed", ri.name, err, err2)
+				}
+				att.clsactFilter = f
+				att.attachMode = "clsact"
 			}
-			p.attachMode = "clsact"
+		} else {
+			f, err := attachClsactFilter(ri.nlLink, prog)
+			if err != nil {
+				_ = p.Close()
+				return nil, fmt.Errorf("bpfprog: interface %q attach clsact: %w", ri.name, err)
+			}
+			att.clsactFilter = f
+			att.attachMode = "clsact"
 		}
-	} else {
-		if err := p.attachClsact(nlLink, prog); err != nil {
-			_ = p.objs.Close()
-			return nil, fmt.Errorf("bpfprog: attach clsact: %w", err)
-		}
-		p.attachMode = "clsact"
+		p.attachments = append(p.attachments, att)
 	}
 
 	rd, err := ringbuf.NewReader(p.objs.SpaEvents)
@@ -146,14 +176,34 @@ func Attach(opts AttachOptions) (*Program, error) {
 	return p, nil
 }
 
-// AttachMode returns "tcx" or "clsact".
+// AttachMode returns a summary of attachment modes across interfaces.
 func (p *Program) AttachMode() string {
-	return p.attachMode
+	if len(p.attachments) == 0 {
+		return ""
+	}
+	if len(p.attachments) == 1 {
+		return p.attachments[0].attachMode
+	}
+	parts := make([]string, len(p.attachments))
+	for i, a := range p.attachments {
+		parts[i] = a.ifaceName + ":" + a.attachMode
+	}
+	return strings.Join(parts, ",")
 }
 
-// EntryName returns "gwknop_tc_eth" or "gwknop_tc_l3".
+// EntryName returns a summary of entry program names across interfaces.
 func (p *Program) EntryName() string {
-	return p.entryName
+	if len(p.attachments) == 0 {
+		return ""
+	}
+	if len(p.attachments) == 1 {
+		return p.attachments[0].entryName
+	}
+	parts := make([]string, len(p.attachments))
+	for i, a := range p.attachments {
+		parts[i] = a.ifaceName + ":" + a.entryName
+	}
+	return strings.Join(parts, ",")
 }
 
 // ReadEvent blocks until the next SPA knock event arrives or the reader is closed.
@@ -225,7 +275,7 @@ func (p *Program) Stats() (Stats, error) {
 	return st, nil
 }
 
-// Close detaches only gwknop's own TC hook (never deleting shared clsact qdisc) and releases all resources.
+// Close detaches only gwknop's own TC hooks (never deleting shared clsact qdiscs) and releases all resources.
 func (p *Program) Close() error {
 	var errs []error
 	if p.reader != nil {
@@ -234,25 +284,29 @@ func (p *Program) Close() error {
 		}
 		p.reader = nil
 	}
-	if p.tcxLink != nil {
-		if err := p.tcxLink.Close(); err != nil {
-			errs = append(errs, err)
+	for i := range p.attachments {
+		att := &p.attachments[i]
+		if att.tcxLink != nil {
+			if err := att.tcxLink.Close(); err != nil {
+				errs = append(errs, err)
+			}
+			att.tcxLink = nil
 		}
-		p.tcxLink = nil
-	}
-	if p.clsactFilter != nil {
-		if err := netlink.FilterDel(p.clsactFilter); err != nil && !errors.Is(err, syscall.ENOENT) {
-			errs = append(errs, err)
+		if att.clsactFilter != nil {
+			if err := netlink.FilterDel(att.clsactFilter); err != nil && !errors.Is(err, syscall.ENOENT) {
+				errs = append(errs, err)
+			}
+			att.clsactFilter = nil
 		}
-		p.clsactFilter = nil
 	}
+	p.attachments = nil
 	if err := p.objs.Close(); err != nil {
 		errs = append(errs, err)
 	}
 	return errors.Join(errs...)
 }
 
-func (p *Program) attachClsact(nlLink netlink.Link, prog *ebpf.Program) error {
+func attachClsactFilter(nlLink netlink.Link, prog *ebpf.Program) (*netlink.BpfFilter, error) {
 	ifIndex := nlLink.Attrs().Index
 
 	// Ensure clsact qdisc exists; ignore EEXIST. Never delete clsact on Close.
@@ -265,12 +319,12 @@ func (p *Program) attachClsact(nlLink netlink.Link, prog *ebpf.Program) error {
 		QdiscType: "clsact",
 	}
 	if err := netlink.QdiscAdd(qdisc); err != nil && !errors.Is(err, syscall.EEXIST) {
-		return fmt.Errorf("add clsact qdisc: %w", err)
+		return nil, fmt.Errorf("add clsact qdisc: %w", err)
 	}
 
 	// Remove any stale gwknop filter left behind by a previous SIGKILL/crash.
 	if err := cleanupStaleClsactFilter(nlLink); err != nil {
-		return fmt.Errorf("cleanup stale clsact filter: %w", err)
+		return nil, fmt.Errorf("cleanup stale clsact filter: %w", err)
 	}
 
 	filter := &netlink.BpfFilter{
@@ -286,12 +340,10 @@ func (p *Program) attachClsact(nlLink netlink.Link, prog *ebpf.Program) error {
 		DirectAction: true,
 	}
 	if err := netlink.FilterAdd(filter); err != nil {
-		return fmt.Errorf("add clsact bpf filter: %w", err)
+		return nil, fmt.Errorf("add clsact bpf filter: %w", err)
 	}
 
-	p.clsactIface = ifIndex
-	p.clsactFilter = filter
-	return nil
+	return filter, nil
 }
 
 func cleanupStaleClsactFilter(nlLink netlink.Link) error {

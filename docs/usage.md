@@ -49,7 +49,64 @@ gwknopd keygen
 
 ### 方案 A：nftables（推荐）
 
-以下为 `/etc/nftables.conf` 完整双栈示例（保护 TCP 22 端口）：
+> **重要警告（防误清空现有规则）**：如果宿主机**已经存在** `nftables` 规则（例如 Docker、UFW、Firewalld 或已有自定义规则），**切勿直接执行带 `flush ruleset` 的 `nft -f /etc/nftables.conf`**，否则会瞬间清空宿主机全部现有规则！请优先使用下方 **方式 A1（手动命令增量添加）** 或 **不含 `flush ruleset` 的独立表增量加载**。
+
+#### 方式 A1：手动 `nft` 命令增量添加（推荐用于已有规则的宿主机，零破坏）
+
+逐条执行以下命令即可在不影响任何现有规则的前提下，为 TCP 22 端口加上 `gwknop` 保护：
+
+```bash
+# 0. 先查看宿主机当前已有表与 input 链，确认是否已有 table inet filter
+sudo nft list tables
+sudo nft -a list chain inet filter input 2>/dev/null || true
+
+# 1. 确保表存在（若已存在则幂等无副作用，不会清空已有规则）
+sudo nft add table inet filter
+
+# 2. 创建静态永久白名单集合（支持单 IP 与 CIDR 网段）并加入自己的管理 IP（防锁死）
+sudo nft add set inet filter static_allow_v4 '{ type ipv4_addr; flags interval; }'
+sudo nft add set inet filter static_allow_v6 '{ type ipv6_addr; flags interval; }'
+sudo nft add element inet filter static_allow_v4 '{ 10.0.0.0/8, 192.168.1.10 }'
+sudo nft add element inet filter static_allow_v6 '{ fd00::/8, 2001:db8::10 }'
+
+# 3. 创建 gwknopd 动态临时白名单集合（必须开启 flags timeout）
+sudo nft add set inet filter gwknop_allow_v4 '{ type ipv4_addr; flags timeout; }'
+sudo nft add set inet filter gwknop_allow_v6 '{ type ipv6_addr; flags timeout; }'
+
+# 4. 创建独立子链 ssh_guard 并写入保护规则（带 counter 流量计数器，便于观测放行与拦截命中数）
+sudo nft add chain inet filter ssh_guard
+sudo nft add rule inet filter ssh_guard ct state established,related counter accept
+sudo nft add rule inet filter ssh_guard ip saddr @static_allow_v4 counter accept
+sudo nft add rule inet filter ssh_guard ip6 saddr @static_allow_v6 counter accept
+sudo nft add rule inet filter ssh_guard ip saddr @gwknop_allow_v4 counter accept
+sudo nft add rule inet filter ssh_guard ip6 saddr @gwknop_allow_v6 counter accept
+sudo nft add rule inet filter ssh_guard counter drop
+
+# 5. 确保 input 链存在，并用 insert 将跳转规则插入顶部（避免被已有的 accept 规则提前放行）
+sudo nft add chain inet filter input '{ type filter hook input priority 0; policy accept; }'
+sudo nft insert rule inet filter input tcp dport 22 counter jump ssh_guard
+
+# 6. 查看各规则实时流量与拦截计数
+sudo nft list chain inet filter ssh_guard
+```
+
+> **如何安全回滚/移除（不影响其他规则）**：
+> ```bash
+> # 1. 查出 "tcp dport 22 jump ssh_guard" 对应的 handle 编号
+> sudo nft -a list chain inet filter input
+> # 2. 按 handle 精确删除跳转规则（将 <HANDLE> 替换为查到的数字）
+> sudo nft delete rule inet filter input handle <HANDLE>
+> # 3. 删除独立链与集合
+> sudo nft delete chain inet filter ssh_guard
+> sudo nft delete set inet filter gwknop_allow_v4
+> sudo nft delete set inet filter gwknop_allow_v6
+> sudo nft delete set inet filter static_allow_v4
+> sudo nft delete set inet filter static_allow_v6
+> ```
+
+#### 方式 A2：通过配置文件加载（全新主机或独立增量文件）
+
+若使用配置文件（如 `/etc/nftables.d/gwknop.nft`），**文件中不要写 `flush ruleset`**，可安全执行 `sudo nft -c -f /etc/nftables.d/gwknop.nft`（干跑校验）后再 `sudo nft -f /etc/nftables.d/gwknop.nft` 增量加载（注意：若已有 `input` 链且前方已有 `accept` 规则，仍建议用方式 A1 的 `nft insert rule` 控制顺序）：
 
 ```nft
 table inet filter {
@@ -77,36 +134,37 @@ table inet filter {
         flags timeout
     }
 
-    # 独立维护 SSH 端口的放行与隐身丢弃规则
+    # 独立维护 SSH 端口的放行与隐身丢弃规则（带 counter 流量计数）
     chain ssh_guard {
         # 1. 已建立连接持续放行（避免 TTL 到期后断开已连上的 SSH 长连接）
-        ct state established,related accept
+        ct state established,related counter accept
 
         # 2. 放行静态永久白名单（双栈）
-        ip saddr @static_allow_v4 accept
-        ip6 saddr @static_allow_v6 accept
+        ip saddr @static_allow_v4 counter accept
+        ip6 saddr @static_allow_v6 counter accept
 
         # 3. 放行 gwknopd 动态临时白名单（双栈）
-        ip saddr @gwknop_allow_v4 accept
-        ip6 saddr @gwknop_allow_v6 accept
+        ip saddr @gwknop_allow_v4 counter accept
+        ip6 saddr @gwknop_allow_v6 counter accept
 
         # 4. 其余流量（包含 NEW 与 INVALID）静默丢弃，彻底隐身
-        drop
+        counter drop
     }
 
     chain input {
         type filter hook input priority 0; policy accept;
 
         # 将目标端口为 TCP 22 的流量跳转到独立链 ssh_guard
-        tcp dport 22 jump ssh_guard
+        tcp dport 22 counter jump ssh_guard
     }
 }
 ```
 
-应用并启用 `nftables`：
+仅当文件确认不含 `flush ruleset`（或是全新无规则主机）时执行增量加载：
 
 ```bash
-sudo nft -f /etc/nftables.conf
+sudo nft -c -f /etc/nftables.d/gwknop.nft   # 先干跑校验语法
+sudo nft -f /etc/nftables.d/gwknop.nft      # 增量加载，不清空已有规则
 sudo systemctl enable --now nftables
 ```
 
@@ -194,7 +252,11 @@ sudo chmod 0700 /etc/gwknop
 `/etc/gwknop/gwknopd.yaml` 示例：
 
 ```yaml
-interface: eth0                 # 监听网卡（支持以太网/lo 及 wg0/tun0/ppp0 等纯三层接口）
+# 监听网卡：支持单网卡（interface: eth0）或多网卡列表（interfaces: [eth0, lo]）
+# 支持以太网/lo 及 wg0/tun0/ppp0 等纯三层接口；与 gwknop serve 同机部署时可同时监听 eth0 和 lo
+interfaces:
+  - eth0
+  - lo
 knock_port: 62201               # UDP 敲门端口（eBPF 捕获后静默丢弃）
 src_rate_limit_pps: 10          # 单源 IP 敲门限速（包/秒）
 global_rate_limit_pps: 200      # 网卡全局敲门限速（包/秒）
@@ -343,6 +405,133 @@ gwknop knock -server 203.0.113.1:62201 -profile 1 -key "$GWKNOP_KEY" -stun && ss
 ```
 
 > 每次重试敲门都必须重新执行 `gwknop knock`（生成全新 Nonce 和时间戳），同一原始 UDP 包不可重放。
+
+---
+
+### 方式四：客户端以 HTTP 守护进程运行（`gwknop serve`，配合前端反向代理）
+
+适合在 Nginx / Caddy / Traefik 后端运行一个本地 HTTP 敲门代理服务：**HTTP 认证（SSO / BasicAuth / OAuth2-Proxy / mTLS）与限流完全由前端反向代理负责**，前端将合法请求与 `X-Forwarded-For` 转发给 `gwknop serve`（支持本地 TCP 端口或 Unix Domain Socket），由 `gwknop serve` 校验参数并向目标 `gwknopd` 发送 **格式 2（75B，AEAD 认证指定 IP）** SPA 包。
+
+#### 1. 编写 `/etc/gwknop/clientd.yaml`
+
+```yaml
+# 支持本地 TCP（如 127.0.0.1:8080）或 Unix Socket（unix:/path[,mode]，默认权限 0666）
+listen: unix:/run/gwknop/clientd.sock,0666
+trust_proxy_headers: true
+trusted_proxies:
+  - 127.0.0.1/8
+  - "::1/128"
+default_ttl: 300s           # URL 未传 ttl 时默认 300s
+default_max_ttl: 7d
+allow_custom_ip: true       # 是否允许通过 URL 参数 ?ip= / ?src= 指定 IP
+allow_direct_target: false  # 建议 false：仅允许敲 targets 中预定义的别名
+
+targets:
+  prod-ssh:
+    addr: 203.0.113.1:62201
+    profile: 1
+    key: "<base64-key>"
+    default_ttl: 300s
+    max_ttl: 7d
+```
+
+#### 2. 启动客户端守护进程（前台测试 / systemd 托管）
+
+前台验证：
+
+```bash
+gwknop serve -config /etc/gwknop/clientd.yaml
+```
+
+生产环境推荐使用 **systemd** 以非特权用户运行（完整模板见 `deploy/systemd/gwknop-clientd.service`）：
+
+```bash
+# 创建无登录权限的专用用户，并确保配置文件仅该用户可读
+sudo useradd --system --no-create-home --shell /usr/sbin/nologin gwknop
+sudo chown gwknop:gwknop /etc/gwknop/clientd.yaml
+sudo chmod 0600 /etc/gwknop/clientd.yaml
+```
+
+创建 `/etc/systemd/system/gwknop-clientd.service`：
+
+```ini
+[Unit]
+Description=gwknop Client HTTP Knock Daemon (gwknop serve)
+Documentation=https://github.com/kongsys/gwknop
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# 无需 root 权限；Group 设为 Nginx 所属组（Debian/Ubuntu 为 www-data，RHEL/CentOS 为 nginx）以便访问 0660 Unix Socket
+User=gwknop
+Group=www-data
+ExecStart=/usr/local/bin/gwknop serve -config /etc/gwknop/clientd.yaml
+Restart=on-failure
+RestartSec=3s
+
+# 自动创建 /run/gwknop（0755 目录 + 0666 Unix Socket，供 unix:/run/gwknop/clientd.sock 使用）
+RuntimeDirectory=gwknop
+RuntimeDirectoryMode=0755
+
+# 零特权能力加固
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ReadOnlyPaths=/etc/gwknop/clientd.yaml
+
+[Install]
+WantedBy=multi-user.target
+```
+
+启用并启动：
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now gwknop-clientd
+sudo systemctl status gwknop-clientd
+```
+
+#### 3. 前端 Nginx 转发示例（认证与限流在 Nginx 层配置）
+
+```nginx
+# 限流区定义在 http {} 块中：
+# limit_req_zone $binary_remote_addr zone=gwknop_limit:10m rate=5r/m;
+
+location = /knock {
+    # 1. 在前端代理层完成认证（如 auth_basic / auth_request 接 SSO / mTLS）与限流
+    auth_basic "gwknop";
+    auth_basic_user_file /etc/nginx/.htpasswd;
+    limit_req zone=gwknop_limit burst=3 nodelay;
+
+    # 2. 转发到 Unix Domain Socket（若 listen 用 127.0.0.1:8080，改为 http://127.0.0.1:8080/knock$is_args$args）
+    proxy_pass http://unix:/run/gwknop/clientd.sock:/knock$is_args$args;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Real-IP $remote_addr;
+}
+```
+
+#### 4. HTTP 调用示例（支持 `GET` / `POST`）
+
+```bash
+# 使用预定义别名 + 自动取 X-Forwarded-For 客户端 IP + 默认 TTL 300s
+curl -u user:pass -X POST "https://knock.example.com/knock?target=prod-ssh"
+
+# 指定自定义 IP 与 TTL（支持 300、300s、1h、7d）
+curl -u user:pass -X POST "https://knock.example.com/knock?target=prod-ssh&ip=198.51.100.25&ttl=1h"
+
+# 直接指定目标服务器 IP:Port 或 域名:Port（需设置 allow_direct_target: true）
+# 1) 使用 clientd.yaml 中的 default_key：
+curl -u user:pass -X POST "https://knock.example.com/knock?targetAddr=ssh.example.com:62201&ttl=1h"
+# 2) 按请求显式传入密钥（推荐用请求头 X-GWKnop-Key 避免密钥进访问日志，也支持 URL 参数 ?key=...）：
+curl -u user:pass -H "X-GWKnop-Key: <base64-key>" \
+  -X POST "https://knock.example.com/knock?targetAddr=203.0.113.1:62201&profile=1&ttl=300s"
+# 注意：若既未传 key 且 clientd.yaml 中 default_key 也为空，将不加密也不发包，返回 400（encrypted: false）
+```
 
 ---
 

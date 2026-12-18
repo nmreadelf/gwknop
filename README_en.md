@@ -112,3 +112,4 @@ sudo make test-integration
 - [Firewall & Set Persistence Guide (Reboot Safety)](docs/persistence.md)
 - [Core Architecture Design](docs/design/architecture.md)
 - [`iptables` + `ipset` Backend Design](docs/design/ipset-backend.md)
+- [Client HTTP Daemon Design (`gwknop serve`)](docs/design/client-daemon.md)

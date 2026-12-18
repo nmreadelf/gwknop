@@ -64,10 +64,13 @@ table inet filter {
 }
 ```
 
-在 `/etc/nftables.conf` 末尾加入引用（如原本无其他规则，文件顶部保留 `flush ruleset` 即可）：
+在 `/etc/nftables.conf` 末尾加入 `include "/etc/nftables.d/*.nft"`：
+
+> **重要警告**：仅当 `/etc/nftables.conf` 接管宿主机全部规则（全新主机）时才在顶部保留 `flush ruleset`。如果宿主机上还有 Docker / UFW / Firewalld 或其他手动维护的 `nftables` 规则，**切勿在手动执行 `nft -f` 时带 `flush ruleset`**，否则会清空所有已有规则；此时应直接对不含 `flush ruleset` 的 `/etc/nftables.d/gwknop.nft` 执行增量加载（或将 `gwknop` 放在独立表 `table inet gwknop` 中）。
 
 ```nft
 #!/usr/sbin/nft -f
+# 注意：已有其他防火墙规则的宿主机请勿直接手动运行带 flush ruleset 的文件！
 flush ruleset
 include "/etc/nftables.d/*.nft"
 ```

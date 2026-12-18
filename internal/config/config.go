@@ -14,7 +14,8 @@ import (
 
 // Config is the top-level gwknopd configuration.
 type Config struct {
-	Interface          string            `yaml:"interface"`
+	Interface          string            `yaml:"interface"`  // Single interface (backwards-compatible)
+	Interfaces         []string          `yaml:"interfaces"` // Multiple interfaces, e.g. [eth0, lo]
 	KnockPort          uint16            `yaml:"knock_port"`
 	SrcRateLimitPPS    uint32            `yaml:"src_rate_limit_pps"`
 	GlobalRateLimitPPS uint32            `yaml:"global_rate_limit_pps"`
@@ -22,6 +23,9 @@ type Config struct {
 	ForceClsact        bool              `yaml:"force_clsact"`
 	ReplayStore        ReplayStoreConfig `yaml:"replay_store"`
 	Profiles           []ProfileConfig   `yaml:"profiles"`
+
+	// ResolvedInterfaces is the deduplicated list of interfaces populated by Validate().
+	ResolvedInterfaces []string `yaml:"-"`
 }
 
 // ReplayStoreConfig configures the persistent WAL replay store.
@@ -84,8 +88,24 @@ func Parse(data []byte) (*Config, error) {
 
 // Validate checks all configuration invariants and decodes base64 keys.
 func (c *Config) Validate() error {
-	if c.Interface == "" {
-		return errors.New("config: interface is required")
+	seenIfaces := make(map[string]struct{})
+	c.ResolvedInterfaces = nil
+	addIface := func(name string) {
+		if name == "" {
+			return
+		}
+		if _, dup := seenIfaces[name]; dup {
+			return
+		}
+		seenIfaces[name] = struct{}{}
+		c.ResolvedInterfaces = append(c.ResolvedInterfaces, name)
+	}
+	addIface(c.Interface)
+	for _, name := range c.Interfaces {
+		addIface(name)
+	}
+	if len(c.ResolvedInterfaces) == 0 {
+		return errors.New("config: interface or interfaces is required")
 	}
 	if c.KnockPort == 0 {
 		return errors.New("config: knock_port must be between 1 and 65535")

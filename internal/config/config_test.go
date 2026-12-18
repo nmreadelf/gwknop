@@ -64,7 +64,7 @@ func TestParseValidationErrors(t *testing.T) {
 		{
 			name:    "missing interface",
 			yaml:    `profiles: []`,
-			wantErr: "interface is required",
+			wantErr: "interface or interfaces is required",
 		},
 		{
 			name: "duplicate profile id",
@@ -150,5 +150,29 @@ profiles:
 	}
 	if cfg.Profiles[0].Backend.Type != "ipset" {
 		t.Fatalf("expected ipset backend, got %q", cfg.Profiles[0].Backend.Type)
+	}
+}
+
+func TestParseMultipleInterfaces(t *testing.T) {
+	raw := `
+interfaces:
+  - eth0
+  - lo
+  - eth0
+profiles:
+  - name: ssh-admin
+    id: 1
+    key: "` + sampleKeyB64() + `"
+    backend:
+      type: nftables
+      table: inet/filter
+      set_v4: gwknop_allow_v4
+`
+	cfg, err := Parse([]byte(raw))
+	if err != nil {
+		t.Fatalf("Parse multi-interface config failed: %v", err)
+	}
+	if len(cfg.ResolvedInterfaces) != 2 || cfg.ResolvedInterfaces[0] != "eth0" || cfg.ResolvedInterfaces[1] != "lo" {
+		t.Fatalf("unexpected ResolvedInterfaces: %v", cfg.ResolvedInterfaces)
 	}
 }

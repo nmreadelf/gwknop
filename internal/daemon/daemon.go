@@ -87,9 +87,9 @@ func New(ctx context.Context, cfg *config.Config, logger *slog.Logger) (*Daemon,
 	}
 	d.replay = rs
 
-	// 3. Load and attach eBPF TC ingress program.
+	// 3. Load and attach eBPF TC ingress program on all configured interfaces.
 	prog, err := bpfprog.Attach(bpfprog.AttachOptions{
-		Interface:          cfg.Interface,
+		Interfaces:         cfg.ResolvedInterfaces,
 		KnockPort:          cfg.KnockPort,
 		SrcRateLimitPPS:    cfg.SrcRateLimitPPS,
 		GlobalRateLimitPPS: cfg.GlobalRateLimitPPS,
@@ -102,7 +102,7 @@ func New(ctx context.Context, cfg *config.Config, logger *slog.Logger) (*Daemon,
 	d.bpf = prog
 
 	logger.Info("gwknopd started",
-		"interface", cfg.Interface,
+		"interfaces", cfg.ResolvedInterfaces,
 		"knock_port", cfg.KnockPort,
 		"attach_mode", prog.AttachMode(),
 		"entry", prog.EntryName(),

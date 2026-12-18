@@ -122,17 +122,18 @@ eBPF 内核态遵循唯一确定性原则：**无法明确解析为目标 `knock
    - `stats_map`（`BPF_MAP_TYPE_PERCPU_ARRAY`）统计 `rx_knock`、`drop_bad_len`、`drop_src_ratelimit`、`drop_global_ratelimit`、`drop_ringbuf_full`，由 Go 周期性读取并输出日志/监控。
    - Go 侧采用有界处理模型（单消费者或固定 Worker 池 + 有界通道），过载时让 Ringbuf 自然背压丢包，绝不无界积压内存导致 OOM。
 
-### 4.4 TC 挂载与完整生命周期管理
+### 4.4 TC 多网卡挂载与完整生命周期管理
 
+- **多网卡共享对象挂载**：支持同时挂载多张网卡（如 `interfaces: [eth0, lo]` 或混合 `eth0` + `wg0`），所有网卡共享同一份已加载的 eBPF Map 与 `spa_events` Ringbuf；启动前先对所有目标网卡校验存在性与 `ARPHRD_*` 链路层类型，按各自类型分别绑定 `gwknop_tc_eth` 或 `gwknop_tc_l3`。任一网卡挂载失败时，自动回滚清理此前已挂载的所有 Link/filter。
 - **Linux >= 6.6（优先 `tcx` 模式）**：
-  - 使用 `link.AttachTCX` 创建**非 pinned** BPF Link，独立挂载，完全不触碰 `clsact` qdisc。
-  - 启动失败、正常退出或 `SIGKILL`/OOM 崩溃时，内核随文件描述符关闭自动卸载 Link，无任何残留。
+  - 使用 `link.AttachTCX` 为每张网卡创建**非 pinned** BPF Link，独立挂载，完全不触碰 `clsact` qdisc。
+  - 启动失败、正常退出或 `SIGKILL`/OOM 崩溃时，内核随文件描述符关闭自动卸载全部 Link，无任何残留。
 - **Linux 5.8~6.5（降级 `clsact` netlink filter 模式）**：
   - **绝不删除 `clsact` qdisc**：启动时若网卡尚无 `clsact` qdisc 则创建之；无论是否由 `gwknopd` 创建，退出时都**禁止删除 `clsact` qdisc**，以免破坏 Cilium 或宿主机其他程序共用的过滤器。
-  - **专属 Filter 标识**：使用固定的 `Handle`（如 `0x67770001`）与专用 `Priority` 标识 `gwknopd` 自身挂载的 filter。
-  - **启动失败**：精确回滚删除自身本次挂载的 filter 并关闭所有 BPF 资源。
-  - **正常退出（`SIGTERM`/`SIGINT`）**：按专属 `Handle`/`Priority` 精确删除自身 filter。
-  - **异常退出（`SIGKILL`/OOM）与重启**：下次启动时，先探测同接口上是否存在相同专属 `Handle`/`Priority` 的残留 filter，若有则先清理或原子替换后再挂载，防止重复挂载；systemd 单元可配套 `ExecStopPost` 兜底清理该专属 filter。
+  - **专属 Filter 标识**：使用固定的 `Handle`（`0x67770001`）与专用 `Priority`（`0x6777`）标识 `gwknopd` 自身挂载的 filter。
+  - **启动失败**：精确回滚删除所有已挂载网卡上的专属 filter 并关闭所有 BPF 资源。
+  - **正常退出（`SIGTERM`/`SIGINT`）**：按专属 `Handle`/`Priority` 精确删除所有网卡上的自身 filter。
+  - **异常退出（`SIGKILL`/OOM）与重启**：下次启动时，先探测各接口上是否存在相同专属 `Handle`/`Priority` 的残留 filter，若有则先清理或原子替换后再挂载，防止重复挂载；systemd 单元可配套 `ExecStopPost` 兜底清理该专属 filter。
 
 ### 4.5 BPF Maps 清单
 
@@ -283,7 +284,10 @@ type Backend interface {
 ### 7.1 服务端配置示例（`gwknopd.yaml`）
 
 ```yaml
-interface: eth0
+# 支持多网卡列表（也向后兼容单网卡 interface: eth0）
+interfaces:
+  - eth0
+  - lo
 knock_port: 62201
 src_rate_limit_pps: 10
 global_rate_limit_pps: 200
@@ -395,28 +399,34 @@ ip6tables -A INPUT -p tcp --dport 22 -j DROP
 ```text
 gwknop/
 ├── bpf/
-│   ├── gwknop.c              # eBPF TC Ingress 程序（敲门包捕获、双层限速、统计、Ringbuf、DROP）
+│   ├── gwknop.c              # eBPF TC Ingress 程序（双入口、敲门包捕获、双层限速、统计、Ringbuf、DROP）
 │   └── common.h              # 内核态与用户态共享结构体定义
 ├── cmd/
-│   ├── gwknopd/              # 服务端守护进程入口
-│   └── gwknop/               # 客户端 CLI（敲门、密钥生成）
+│   ├── gwknopd/              # 服务端守护进程入口（含 keygen / help）
+│   └── gwknop/               # 跨平台客户端 CLI（knock / serve / keygen / help + OS 专属 DF 标志）
 ├── docs/
+│   ├── usage.md              # 用户使用与部署指南（nftables / iptables + systemd + clientd）
+│   ├── persistence.md        # 防火墙规则与集合持久化指南（防重启丢失）
 │   └── design/
-│       └── architecture.md   # 本架构设计文档
+│       ├── architecture.md   # 核心架构设计文档
+│       ├── ipset-backend.md  # iptables + ipset 后端设计文档
+│       └── client-daemon.md  # 客户端 HTTP 守护进程 (gwknop serve) 设计文档
 ├── internal/
 │   ├── backend/
 │   │   ├── backend.go        # Backend 接口定义
 │   │   ├── nftables.go       # google/nftables Netlink 后端
-│   │   └── ipset.go          # ipset Netlink 后端
+│   │   └── ipset.go          # vishvananda/netlink ipset 后端
 │   ├── bpfprog/              # bpf2go 生成文件、TC (tcx/clsact) 生命周期管理、Ringbuf 与统计读取
-│   ├── config/               # YAML 配置解析与校验
+│   ├── clientd/              # 客户端 HTTP 守护进程（前端代理转发、XFF 防伪造、别名与 TTL 校验）
+│   ├── config/               # YAML 配置解析、校验与扩展时长 (w/d/h/m/s)
 │   ├── daemon/               # 有界事件循环、信号处理、结构化审计日志
-│   ├── replay/               # 持久化防重放存储 (WAL + 内存索引 + fail-closed 容量控制)
-│   └── spa/
-│       ├── codec.go          # V1 两种格式 (58B/75B) 二进制 AEAD 协议编解码与严格字段校验
-│       └── testdata/         # 固化协议测试向量
+│   ├── replay/               # 持久化防重放存储 (44B WAL + CRC32 + fail-closed 容量与损坏控制)
+│   ├── spa/                  # V1 两种格式 (58B/75B) 二进制 AEAD 协议编解码与严格字段校验
+│   └── stun/                 # RFC 5389 STUN 客户端（自动发现公网 IP，多服务器故障切换）
 ├── test/
-│   └── integration/          # Linux network namespace 端到端集成测试
+│   └── integration/          # Linux network namespace 端到端集成测试（复用 nftables / ipset 双后端 + STUN）
+├── .github/workflows/
+│   └── build.yml             # 自动测试、多平台交叉编译与 Tag 自动发布
 ├── go.mod
 └── Makefile
 ```
@@ -439,9 +449,11 @@ gwknop/
     4. **异常退出与 TC 生命周期**：预挂无关 `clsact` dummy filter 后 `SIGKILL` 强杀 `gwknopd` 不破坏 `clsact` 与 dummy filter，重启能替换残留 filter 并正常工作，`SIGTERM` 正常退出仅清理自身 filter；
     5. **边界报文与双入口**：IPv4 分片包、802.1Q VLAN 包、错误长度包（命中 `drop_bad_len`）以及 `tun0` 纯三层入口验证。
 
-### Phase 2：生产增强
-- 实现 `internal/backend/ipset.go`（Netlink 方式支持 `iptables` + `ip6tables` + `ipset` 双栈）。
-- 支持多网卡挂载、平滑密钥轮换、systemd service 模板与结构化审计日志（JSON/text）、Prometheus 指标暴露（含内核 `stats_map` 丢包统计与防重放拒绝计数）。
+### Phase 2：生产增强（部分已完成）
+- [已完成] 实现 `internal/backend/ipset.go`（Netlink 方式支持 `iptables` + `ip6tables` + `ipset` 双栈），详见 [ipset-backend.md](ipset-backend.md)。
+- [已完成] 多网卡同时挂载（`interfaces: [eth0, lo, ...]` 共享 eBPF 对象与 Ringbuf，按网卡链路层自动适配 `eth`/`l3` 并支持失败原子回滚）。
+- [已完成] 客户端扩展能力：RFC 5389 STUN 公网 IP 自动发现（`internal/stun`）、扩展时长解析 `w`/`d`/`h`/`m`/`s`（`internal/config/duration.go`）、客户端 HTTP 守护进程模式 `gwknop serve`（详见 [client-daemon.md](client-daemon.md)）及 Linux/macOS/Windows 跨平台自动构建 CI。
+- [待做] SIGHUP 配置热加载、Prometheus 指标暴露（含内核 `stats_map` 丢包统计与防重放拒绝计数）。
 
 ### Phase 3：生态扩展（按需）
 - 增加原版 `fwknop` SPA 协议兼容解码器（AES-256-CBC + HMAC-SHA256）。

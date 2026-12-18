@@ -1,0 +1,31 @@
+[Unit]
+Description=gwknop Client HTTP Knock Daemon (gwknop serve)
+Documentation=https://github.com/kongsys/gwknop
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# 无需 root 权限运行
+User=gwknop
+Group=www-data
+ExecStart=/usr/local/bin/gwknop serve -config /etc/gwknop/clientd.yaml
+Restart=on-failure
+RestartSec=3s
+
+# 自动创建 /run/gwknop（0755 目录 + 0666 Unix Socket，方便任意前端反代进程访问）
+RuntimeDirectory=gwknop
+RuntimeDirectoryMode=0755
+
+# 安全加固（纯普通进程，零特权能力）
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ReadOnlyPaths=/etc/gwknop/clientd.yaml
+
+[Install]
+WantedBy=multi-user.target

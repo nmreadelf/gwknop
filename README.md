@@ -112,3 +112,4 @@ sudo make test-integration
 - [持久化指南（防重启规则与集合丢失）](docs/persistence.md)
 - [核心架构设计文档](docs/design/architecture.md)
 - [iptables + ipset 后端设计文档](docs/design/ipset-backend.md)
+- [客户端 HTTP 守护进程设计文档（gwknop serve）](docs/design/client-daemon.md)
